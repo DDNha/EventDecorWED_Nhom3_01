@@ -1,0 +1,52 @@
+{% extends "admin/base.html" %}
+{% block title %}Voucher giảm giá{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">KHUYẾN MÃI</p><h1>Voucher giảm giá</h1><p>Tạo mã giảm giá cho khách hàng áp dụng khi thanh toán. Phần giảm do nền tảng chịu, đối tác vẫn nhận đủ.</p></div></div>
+<section class="metric-grid compact">
+  <article class="metric-card"><span>Tổng voucher</span><strong>{{ summary.total or 0 }}</strong></article>
+  <article class="metric-card accent-green"><span>Đang hoạt động</span><strong>{{ summary.active_count or 0 }}</strong></article>
+  <article class="metric-card accent-blue"><span>Lượt đã dùng</span><strong>{{ summary.used_count or 0 }}</strong></article>
+  <article class="metric-card accent-orange"><span>Tổng tiền đã giảm</span><strong class="money-value">{{ summary.total_discount or '0 ₫' }}</strong></article>
+</section>
+<section class="panel">
+  <div class="panel-head"><div><h2>Tạo voucher mới</h2><p>Mỗi khách hàng chỉ dùng được một voucher một lần. Bỏ trống tổng lượt hoặc ngày để không giới hạn.</p></div></div>
+  <form class="filter-bar wrap" data-admin-action method="post" action="/admin/vouchers">
+    <label><span>Mã voucher</span><input name="code" required maxlength="40" pattern="[A-Za-z0-9_\-]{3,40}" placeholder="VD: TET2027" style="text-transform:uppercase"></label>
+    <label><span>Loại giảm</span><select name="discount_type" id="voucher-type"><option value="fixed">Số tiền cố định (₫)</option><option value="percent">Phần trăm (%)</option></select></label>
+    <label><span>Giá trị giảm</span><input type="number" name="discount_value" required min="1" step="1" placeholder="VD: 200000 hoặc 10"></label>
+    <label id="voucher-max-field" hidden><span>Giảm tối đa (₫)</span><input type="number" name="max_discount" min="1" step="1" placeholder="Không giới hạn"></label>
+    <label><span>Đơn tối thiểu (₫)</span><input type="number" name="min_order_amount" min="0" step="1" placeholder="0"></label>
+    <label><span>Tổng lượt dùng</span><input type="number" name="usage_limit" min="1" step="1" placeholder="Không giới hạn"></label>
+    <label><span>Từ ngày</span><input type="date" name="start_date"></label>
+    <label><span>Đến ngày</span><input type="date" name="end_date"></label>
+    <label class="search-field"><span>Mô tả</span><input name="description" maxlength="255" placeholder="Ghi chú nội bộ về chương trình"></label>
+    <button class="btn primary" type="submit">Tạo voucher</button>
+  </form>
+  <div class="table-wrap"><table><thead><tr><th>Mã</th><th>Mức giảm</th><th>Điều kiện</th><th>Hiệu lực</th><th>Đã dùng</th><th>Đã giảm</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>
+    {% for item in vouchers %}<tr>
+      <td><b class="order-id">{{ item.code }}</b><small class="block">{{ item.description or 'Không có mô tả' }}</small></td>
+      <td><b>{{ item.discount_text }}</b><small class="block">{{ 'Theo phần trăm' if item.discount_type == 'percent' else 'Số tiền cố định' }}</small></td>
+      <td>{{ item.min_text }}<small class="block">Mỗi khách 1 lần</small></td>
+      <td>{{ item.period_text }}</td>
+      <td><b>{{ item.usage_text }}</b></td>
+      <td class="amount">{{ item.total_discount_text }}</td>
+      <td><span class="status {{ item.state_class }}">{{ item.state_label }}</span></td>
+      <td><div class="decision-actions" style="justify-content:flex-start">
+        <form data-admin-action method="post" action="/admin/vouchers/{{ item.id }}/status"><input type="hidden" name="status" value="{% if item.status == 'active' %}inactive{% else %}active{% endif %}"><button class="btn tiny {% if item.status == 'active' %}ghost{% else %}success{% endif %}" type="submit">{% if item.status == 'active' %}Tạm tắt{% else %}Bật lại{% endif %}</button></form>
+        {% if item.used_count == 0 %}<form data-admin-action data-confirm="Xóa vĩnh viễn voucher {{ item.code }}?" method="post" action="/admin/vouchers/{{ item.id }}/delete"><button class="btn tiny danger" type="submit">Xóa</button></form>{% endif %}
+      </div></td>
+    </tr>{% else %}<tr><td class="empty-cell" colspan="8">Chưa có voucher nào. Hãy tạo voucher đầu tiên ở form phía trên.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var type = document.getElementById('voucher-type');
+    var maxField = document.getElementById('voucher-max-field');
+    function sync() { maxField.hidden = type.value !== 'percent'; if (maxField.hidden) maxField.querySelector('input').value = ''; }
+    type.addEventListener('change', sync);
+    sync();
+  })();
+</script>
+{% endblock %}

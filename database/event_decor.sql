@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS orders (
   total_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
   discount_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
   final_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+  voucher_id INT UNSIGNED NULL,
+  voucher_code VARCHAR(40) NULL,
   payment_method VARCHAR(100) NULL,
   status ENUM('pending','approved','accepted','surveying','setup','inspection','completed','rejected','cancelled') NOT NULL DEFAULT 'pending',
   commission_rate DECIMAL(5,2) NOT NULL DEFAULT 10,
@@ -175,6 +177,36 @@ CREATE TABLE IF NOT EXISTS reports (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   KEY idx_report_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS vouchers (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  code VARCHAR(40) NOT NULL UNIQUE,
+  description VARCHAR(255) NULL,
+  discount_type ENUM('percent','fixed') NOT NULL DEFAULT 'fixed',
+  discount_value DECIMAL(15,2) NOT NULL,
+  max_discount DECIMAL(15,2) NULL,
+  min_order_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+  usage_limit INT UNSIGNED NULL,
+  used_count INT UNSIGNED NOT NULL DEFAULT 0,
+  start_date DATE NULL,
+  end_date DATE NULL,
+  status ENUM('active','inactive') NOT NULL DEFAULT 'active',
+  created_by INT UNSIGNED NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  KEY idx_voucher_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS voucher_usages (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  voucher_id INT UNSIGNED NOT NULL,
+  user_id INT UNSIGNED NOT NULL,
+  order_ids VARCHAR(255) NULL,
+  discount_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_voucher_user (voucher_id, user_id),
+  KEY idx_usage_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT INTO partners (name, image, description, address, phone, email, status)

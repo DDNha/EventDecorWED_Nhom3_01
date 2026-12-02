@@ -69,9 +69,77 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     return result;
   }
 
-  function renderCheckout(res, status, summary, form, error, user, scheduleGroups = []) {
+  // ================= VOUCHER =================
+  function normalizeVoucherCode(value) {
+    return String(value || '').trim().toUpperCase();
+  }
+
+  function voucherError(message) {
+    return Object.assign(new Error(message), { code: 'VOUCHER_INVALID' });
+  }
+
+  // Kiểm tra mã và tính số tiền giảm trên tạm tính (chưa gồm phí dịch vụ).
+  // lock = true: khóa dòng voucher trong transaction để không dùng vượt số lượt.
+  async function evaluateVoucher(db, code, userId, subtotal, lock = false) {
+    if (!/^[A-Z0-9_-]{3,40}$/.test(code)) throw voucherError('Mã giảm giá không hợp lệ.');
+    const [[voucher]] = await db.query(
+      `SELECT id, code, discount_type, discount_value, max_discount, min_order_amount, usage_limit, used_count, status,
+              (start_date IS NULL OR start_date <= CURRENT_DATE) AS started,
+              (end_date IS NULL OR end_date >= CURRENT_DATE) AS not_expired
+       FROM vouchers WHERE code = ?${lock ? ' FOR UPDATE' : ''}`, [code]
+    );
+    if (!voucher || voucher.status !== 'active') throw voucherError('Mã giảm giá không tồn tại hoặc đã ngừng áp dụng.');
+    if (!Number(voucher.started)) throw voucherError('Mã giảm giá chưa đến thời gian áp dụng.');
+    if (!Number(voucher.not_expired)) throw voucherError('Mã giảm giá đã hết hạn.');
+    if (voucher.usage_limit !== null && Number(voucher.used_count) >= Number(voucher.usage_limit)) {
+      throw voucherError('Mã giảm giá đã hết lượt sử dụng.');
+    }
+    const [[used]] = await db.query('SELECT id FROM voucher_usages WHERE voucher_id = ? AND user_id = ? LIMIT 1', [voucher.id, userId]);
+    if (used) throw voucherError('Bạn đã sử dụng mã giảm giá này rồi.');
+    if (subtotal < Number(voucher.min_order_amount)) {
+      throw voucherError(`Mã chỉ áp dụng cho đơn có tạm tính từ ${Number(voucher.min_order_amount).toLocaleString('vi-VN')} ₫.`);
+    }
+    let discount = voucher.discount_type === 'percent'
+      ? Math.round(subtotal * Number(voucher.discount_value) / 100)
+      : Math.round(Number(voucher.discount_value));
+    if (voucher.discount_type === 'percent' && voucher.max_discount !== null) discount = Math.min(discount, Math.round(Number(voucher.max_discount)));
+    discount = Math.max(0, Math.min(discount, subtotal));
+    return { id: voucher.id, code: voucher.code, discount };
+  }
+
+  // Tính thử voucher để hiển thị trên trang checkout (không ghi gì vào DB).
+  async function previewVoucher(code, userId, subtotal) {
+    if (!code) return null;
+    try {
+      const voucher = await evaluateVoucher(pool, code, userId, subtotal);
+      voucher.message = `Đã áp dụng mã ${voucher.code}: giảm ${voucher.discount.toLocaleString('vi-VN')} ₫.`;
+      return voucher;
+    } catch (error) {
+      if (error.code !== 'VOUCHER_INVALID') throw error;
+      return { code, discount: 0, error: error.message };
+    }
+  }
+
+  // Chia tiền giảm cho các đơn (tách theo đối tác) theo tỷ lệ tạm tính; đơn cuối nhận phần dư do làm tròn.
+  function splitDiscount(discount, subtotals) {
+    const total = subtotals.reduce((sum, value) => sum + value, 0);
+    let remaining = discount;
+    return subtotals.map((value, index) => {
+      if (index === subtotals.length - 1) return remaining;
+      const share = total > 0 ? Math.round(discount * value / total) : 0;
+      remaining -= share;
+      return share;
+    });
+  }
+
+  function renderCheckout(res, status, summary, form, error, user, scheduleGroups = [], voucher = null) {
+    const discount = voucher && voucher.discount ? voucher.discount : 0;
     return res.status(status).render('cart_checkout.html', {
-      ...summary, methods: METHODS, form, error, user, scheduleGroups
+      ...summary, total: summary.total - discount, discount,
+      voucherCode: voucher ? voucher.code : normalizeVoucherCode(form.voucher_code),
+      voucherError: voucher ? voucher.error || null : null,
+      voucherMessage: voucher ? voucher.message || null : null,
+      methods: METHODS, form, error, user, scheduleGroups
     });
   }
 
@@ -88,11 +156,24 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     } catch (error) { next(error); }
   });
 
+  // Nút "Áp dụng" mã giảm giá: tính thử và hiển thị lại trang, giữ nguyên dữ liệu khách đã nhập.
+  router.post('/checkout/voucher', requireCustomer, async (req, res, next) => {
+    const summary = buildLines(req.session.cart);
+    if (!summary.lines.length) return res.redirect('/cart');
+    const form = req.body;
+    try {
+      const scheduleGroups = await getScheduleGroups(summary.lines);
+      const voucher = await previewVoucher(normalizeVoucherCode(form.voucher_code), req.session.user.id, summary.subtotal);
+      return renderCheckout(res, voucher && voucher.error ? 400 : 200, summary, form, null, req.session.user, scheduleGroups, voucher);
+    } catch (error) { next(error); }
+  });
+
   router.post('/checkout', requireCustomer, async (req, res) => {
     const summary = buildLines(req.session.cart);
     if (!summary.lines.length) return res.redirect('/cart');
 
     const form = req.body;
+    const voucherCode = normalizeVoucherCode(form.voucher_code);
     const name = String(form.name || '').trim();
     const phone = String(form.phone || '').trim();
     const address = String(form.address || '').trim();
@@ -113,14 +194,22 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     }
     if (error) {
       const scheduleGroups = await getScheduleGroups(summary.lines);
-      return renderCheckout(res, 400, summary, form, error, req.session.user, scheduleGroups);
+      const voucher = await previewVoucher(voucherCode, req.session.user.id, summary.subtotal);
+      return renderCheckout(res, 400, summary, form, error, req.session.user, scheduleGroups, voucher);
     }
 
     const connection = await pool.getConnection();
+    let voucher = null;
     try {
       await connection.beginTransaction();
+      if (voucherCode) {
+        voucher = await evaluateVoucher(connection, voucherCode, req.session.user.id, summary.subtotal, true);
+      }
+      const groupEntries = [...groups];
+      const discountShares = splitDiscount(voucher ? voucher.discount : 0,
+        groupEntries.map(([, lines]) => lines.reduce((sum, line) => sum + line.lineTotal, 0)));
       const orderIds = [];
-      for (const [partnerId, lines] of groups) {
+      for (const [groupIndex, [partnerId, lines]] of groupEntries.entries()) {
         const scheduleId = Number(form[`schedule_${partnerId}`]);
         const [[schedule]] = await connection.query(
           `SELECT id,work_date,start_time,end_time FROM partner_schedules
@@ -135,18 +224,22 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
         const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
         const fee = Math.round(subtotal * FEE_RATE);
         const total = subtotal + fee;
-        const commission = Math.round(total * COMMISSION_RATE / 100);
+        // Nền tảng chịu tiền giảm: đối tác nhận như khi không có voucher, hoa hồng sàn bị trừ phần giảm.
+        const discount = discountShares[groupIndex];
+        const finalAmount = total - discount;
+        const payout = total - Math.round(total * COMMISSION_RATE / 100);
+        const commission = finalAmount - payout;
         const serviceName = lines.map((line) => line.service.title).join(', ').slice(0, 200);
         const [result] = await connection.query(
           `INSERT INTO orders
            (user_id, partner_id, customer_name, customer_phone, service_name,
             event_date, event_time, event_location, note, total_amount, schedule_id,
-            discount_amount, final_amount, payment_method, status, source_role,
+            discount_amount, voucher_id, voucher_code, final_amount, payment_method, status, source_role,
             commission_rate, commission_amount, partner_payout)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'pending', 'customer', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'customer', ?, ?, ?)`,
           [req.session.user.id, partnerId, name, phone, serviceName, schedule.work_date, schedule.start_time,
-            address, note, subtotal, schedule.id, total, METHODS[form.method], COMMISSION_RATE,
-            commission, total - commission]
+            address, note, subtotal, schedule.id, discount, voucher ? voucher.id : null, voucher ? voucher.code : null,
+            finalAmount, METHODS[form.method], COMMISSION_RATE, commission, payout]
         );
         orderIds.push(result.insertId);
         await connection.query(
@@ -160,6 +253,18 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
         );
         await connection.query("UPDATE partner_schedules SET status='busy' WHERE id=?", [schedule.id]);
       }
+      if (voucher) {
+        try {
+          await connection.query(
+            'INSERT INTO voucher_usages (voucher_id, user_id, order_ids, discount_amount) VALUES (?, ?, ?, ?)',
+            [voucher.id, req.session.user.id, orderIds.join(','), voucher.discount]
+          );
+        } catch (usageError) {
+          if (usageError.code === 'ER_DUP_ENTRY') throw voucherError('Bạn đã sử dụng mã giảm giá này rồi.');
+          throw usageError;
+        }
+        await connection.query('UPDATE vouchers SET used_count = used_count + 1 WHERE id = ?', [voucher.id]);
+      }
       await connection.commit();
       req.session.cart = [];
       return req.session.save(() => res.redirect(`/orders?new=${orderIds.join(',')}`));
@@ -167,9 +272,13 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
       await connection.rollback();
       console.error('Lỗi tạo đơn hàng:', databaseError);
       const scheduleGroups = await getScheduleGroups(summary.lines);
+      if (databaseError.code === 'VOUCHER_INVALID') {
+        return renderCheckout(res, 409, summary, form, databaseError.message, req.session.user, scheduleGroups,
+          { code: voucherCode, discount: 0, error: databaseError.message });
+      }
       return renderCheckout(res, databaseError.code === 'SCHEDULE_UNAVAILABLE' ? 409 : 500, summary, form,
         databaseError.code === 'SCHEDULE_UNAVAILABLE' ? databaseError.message : `Không thể tạo đơn hàng: ${databaseError.sqlMessage || 'vui lòng thử lại.'}`,
-        req.session.user, scheduleGroups);
+        req.session.user, scheduleGroups, voucher);
     } finally {
       connection.release();
     }

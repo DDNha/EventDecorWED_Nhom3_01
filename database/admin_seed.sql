@@ -54,6 +54,22 @@ WHERE o.note LIKE '[ADMIN-SEED:%';
 
 DELETE FROM reports WHERE subject LIKE '[SEED]%';
 DELETE FROM orders WHERE note LIKE '[ADMIN-SEED:%';
+DELETE vu FROM voucher_usages vu JOIN vouchers v ON v.id = vu.voucher_id WHERE v.code LIKE 'SEED-%';
+DELETE FROM vouchers WHERE code LIKE 'SEED-%';
+
+-- 3b. Voucher giảm giá ở đủ trạng thái (đang hoạt động, hết hạn, chưa bắt đầu, tạm tắt, hết lượt)
+INSERT INTO vouchers
+  (code, description, discount_type, discount_value, max_discount, min_order_amount,
+   usage_limit, used_count, start_date, end_date, status, created_by)
+VALUES
+  ('SEED-GIAM10', '[SEED] Giảm 10% tối đa 1 triệu cho đơn từ 5 triệu', 'percent', 10, 1000000, 5000000, 100, 1, NULL, NULL, 'active', @admin_id),
+  ('SEED-500K', '[SEED] Giảm 500.000 ₫ cho đơn từ 3 triệu', 'fixed', 500000, NULL, 3000000, 50, 0, CURRENT_DATE, DATE_ADD(CURRENT_DATE, INTERVAL 30 DAY), 'active', @admin_id),
+  ('SEED-HETHAN', '[SEED] Voucher đã hết hạn', 'fixed', 300000, NULL, 0, NULL, 0, DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY), DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY), 'active', @admin_id),
+  ('SEED-SAPTOI', '[SEED] Giảm 15% sắp áp dụng', 'percent', 15, 2000000, 0, 200, 0, DATE_ADD(CURRENT_DATE, INTERVAL 7 DAY), DATE_ADD(CURRENT_DATE, INTERVAL 37 DAY), 'active', @admin_id),
+  ('SEED-TAMTAT', '[SEED] Voucher đang tạm tắt', 'fixed', 200000, NULL, 0, NULL, 0, NULL, NULL, 'inactive', @admin_id),
+  ('SEED-HETLUOT', '[SEED] Voucher đã dùng hết lượt', 'fixed', 1000000, NULL, 0, 1, 1, NULL, NULL, 'active', @admin_id);
+
+SET @voucher_giam10 := (SELECT id FROM vouchers WHERE code = 'SEED-GIAM10' LIMIT 1);
 
 -- 4. Đơn hàng ở đủ trạng thái và trải qua nhiều tháng
 INSERT INTO orders
@@ -109,6 +125,24 @@ VALUES
   (@customer_anna, @partner_party, 'customer', 'Nguyễn Minh Anh', '0901000002', 'Trang trí lễ đính hôn',
    DATE_ADD(CURRENT_DATE, INTERVAL 5 DAY), '09:30:00', 'Quận 6, TP.HCM', '[ADMIN-SEED:O12] Đơn đã hủy',
    9000000, 0, 9000000, 'Tiền mặt', 'cancelled', 10, 900000, 8100000, 'Khách hàng yêu cầu hủy.', @admin_id, NULL, DATE_SUB(NOW(), INTERVAL 9 DAY));
+
+-- Đơn khách hàng có dùng voucher SEED-GIAM10 (nền tảng chịu tiền giảm):
+-- tạm tính 10.000.000 + phí 5% = 10.500.000; giảm 10% chạm trần 1.000.000 => khách trả 9.500.000;
+-- đối tác nhận 10.500.000 - 10% = 9.450.000; hoa hồng sàn = 9.500.000 - 9.450.000 = 50.000.
+INSERT INTO orders
+  (user_id, partner_id, source_role, customer_name, customer_phone, service_name,
+   event_date, event_time, event_location, note, total_amount, discount_amount,
+   voucher_id, voucher_code, final_amount, payment_method, status, commission_rate,
+   commission_amount, partner_payout, created_at)
+VALUES
+  (@customer_anna, @partner_party, 'customer', 'Nguyễn Minh Anh', '0901000002', 'Trang trí tiệc tân gia',
+   DATE_ADD(CURRENT_DATE, INTERVAL 21 DAY), '17:00:00', 'Quận 4, TP.HCM', '[ADMIN-SEED:O13] Đơn có áp dụng voucher',
+   10000000, 1000000, @voucher_giam10, 'SEED-GIAM10', 9500000, 'Chuyển khoản', 'pending', 10,
+   50000, 9450000, NOW());
+
+INSERT INTO voucher_usages (voucher_id, user_id, order_ids, discount_amount)
+SELECT @voucher_giam10, @customer_anna, CAST(id AS CHAR), 1000000
+FROM orders WHERE note LIKE '[ADMIN-SEED:O13]%' LIMIT 1;
 
 -- Mỗi đơn có một dịch vụ để kiểm thử chi tiết và liên kết đối tác.
 INSERT INTO order_items (order_id, service_id, quantity, price)

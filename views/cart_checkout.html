@@ -80,12 +80,27 @@
           </div>
           {% endfor %}
           <hr>
+          <label class="form-label fw-semibold" for="voucher-code">Mã giảm giá</label>
+          <div class="input-group">
+            <input class="form-control {% if voucherError %}is-invalid{% elif voucherMessage %}is-valid{% endif %}" id="voucher-code"
+                   name="voucher_code" value="{{ voucherCode }}" maxlength="40" placeholder="Nhập mã voucher" style="text-transform:uppercase">
+            <button type="submit" class="btn btn-outline-secondary" formaction="/checkout/voucher" formnovalidate>Áp dụng</button>
+          </div>
+          {% if voucherError %}<small class="text-danger d-block mt-1">{{ voucherError }}</small>
+          {% elif voucherMessage %}<small class="text-success d-block mt-1">{{ voucherMessage }}</small>
+          {% else %}<small class="text-muted d-block mt-1">Xóa mã rồi bấm "Áp dụng" để bỏ voucher.</small>{% endif %}
+          <hr>
           <div class="d-flex justify-content-between mb-2">
             <span class="text-muted">Tạm tính</span><span>{{ subtotal | vnd }} ₫</span>
           </div>
           <div class="d-flex justify-content-between mb-3">
             <span class="text-muted">Phí dịch vụ (5%)</span><span>{{ fee | vnd }} ₫</span>
           </div>
+          {% if discount %}
+          <div class="d-flex justify-content-between mb-3">
+            <span class="text-muted">Giảm giá ({{ voucherCode }})</span><span class="text-success">−{{ discount | vnd }} ₫</span>
+          </div>
+          {% endif %}
           <div class="d-flex justify-content-between mb-4">
             <span class="fw-bold fs-5">Tổng cộng</span>
             <span class="fw-bold fs-5" style="color:#ed4690;">{{ total | vnd }} ₫</span>

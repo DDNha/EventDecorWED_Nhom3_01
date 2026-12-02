@@ -39,6 +39,12 @@ const serviceStatusLabels = {
 const reportStatusLabels = {
   open: 'Mới tiếp nhận', in_progress: 'Đang xử lý', resolved: 'Đã giải quyết', rejected: 'Từ chối'
 };
+const voucherStateLabels = {
+  active: 'Đang hoạt động', scheduled: 'Chưa bắt đầu', expired: 'Hết hạn', exhausted: 'Hết lượt', inactive: 'Tạm tắt'
+};
+const voucherStateClasses = {
+  active: 'status-completed', scheduled: 'status-pending', expired: 'status-cancelled', exhausted: 'status-cancelled', inactive: 'status-locked'
+};
 const partnerTransitions = {
   approved: 'accepted', accepted: 'surveying', surveying: 'setup', setup: 'inspection', inspection: 'completed'
 };
@@ -401,6 +407,105 @@ module.exports = function createAdminRoutes({ pool, refreshServices = async () =
     if(!status)return actionError(req,res,400,'Quyết định không hợp lệ.');
     const connection=await pool.getConnection();
     try{await connection.beginTransaction();const [[report]]=await connection.query('SELECT rr.review_id,r.service_id FROM review_reports rr JOIN reviews r ON r.id=rr.review_id WHERE rr.id=? FOR UPDATE',[req.params.id]);if(!report){await connection.rollback();return actionError(req,res,404,'Không tìm thấy báo cáo.');}await connection.query('UPDATE review_reports SET status=?,admin_note=?,handled_by=?,resolved_at=NOW() WHERE id=?',[status,String(req.body.admin_note||'').trim()||null,req.session.user.id,req.params.id]);if(status==='resolved'&&req.body.hide_review==='1'){await connection.query("UPDATE reviews SET status='hidden' WHERE id=?",[report.review_id]);await connection.query(`UPDATE services s SET s.rating=(SELECT COALESCE(AVG(r.rating),0) FROM reviews r WHERE r.service_id=s.id AND r.status='published'),s.reviews=(SELECT COUNT(*) FROM reviews r WHERE r.service_id=s.id AND r.status='published') WHERE s.id=?`,[report.service_id]);}await connection.commit();return actionSuccess(req,res,'Đã xử lý báo cáo đánh giá.','/admin/reviews');}catch(error){await connection.rollback();next(error);}finally{connection.release();}
+  });
+
+  // ================= VOUCHER GIẢM GIÁ =================
+  router.get('/admin/vouchers', async (req, res, next) => {
+    try {
+      const [rows] = await pool.query(`
+        SELECT v.*,
+               DATE_FORMAT(v.start_date, '%d/%m/%Y') AS start_text,
+               DATE_FORMAT(v.end_date, '%d/%m/%Y') AS end_text,
+               CASE
+                 WHEN v.status = 'inactive' THEN 'inactive'
+                 WHEN v.end_date IS NOT NULL AND v.end_date < CURRENT_DATE THEN 'expired'
+                 WHEN v.start_date IS NOT NULL AND v.start_date > CURRENT_DATE THEN 'scheduled'
+                 WHEN v.usage_limit IS NOT NULL AND v.used_count >= v.usage_limit THEN 'exhausted'
+                 ELSE 'active'
+               END AS state,
+               (SELECT COALESCE(SUM(vu.discount_amount), 0) FROM voucher_usages vu WHERE vu.voucher_id = v.id) AS total_discount
+        FROM vouchers v
+        ORDER BY v.created_at DESC, v.id DESC`);
+      const vouchers = rows.map((row) => ({
+        ...row,
+        state_label: voucherStateLabels[row.state],
+        state_class: voucherStateClasses[row.state],
+        discount_text: row.discount_type === 'percent'
+          ? `${Number(row.discount_value)}%${row.max_discount ? ` · tối đa ${money(row.max_discount)}` : ''}`
+          : money(row.discount_value),
+        min_text: Number(row.min_order_amount) > 0 ? `Đơn từ ${money(row.min_order_amount)}` : 'Không yêu cầu',
+        usage_text: `${row.used_count}/${row.usage_limit === null ? '∞' : row.usage_limit}`,
+        period_text: `${row.start_text || 'Ngay'} → ${row.end_text || 'Không giới hạn'}`,
+        total_discount_text: money(row.total_discount)
+      }));
+      const summary = {
+        total: vouchers.length,
+        active_count: vouchers.filter((item) => item.state === 'active').length,
+        used_count: vouchers.reduce((sum, item) => sum + Number(item.used_count), 0),
+        total_discount: money(vouchers.reduce((sum, item) => sum + Number(item.total_discount), 0))
+      };
+      res.render('admin/vouchers.html', {
+        admin: req.session.user, active: 'vouchers', vouchers, summary, notice: req.query.notice || ''
+      });
+    } catch (error) { next(error); }
+  });
+
+  router.post('/admin/vouchers', async (req, res, next) => {
+    const code = String(req.body.code || '').trim().toUpperCase();
+    const discountType = req.body.discount_type;
+    const discountValue = Number(req.body.discount_value);
+    const maxDiscount = String(req.body.max_discount || '').trim() === '' ? null : Number(req.body.max_discount);
+    const minOrder = String(req.body.min_order_amount || '').trim() === '' ? 0 : Number(req.body.min_order_amount);
+    const usageLimit = String(req.body.usage_limit || '').trim() === '' ? null : Number(req.body.usage_limit);
+    const startDate = String(req.body.start_date || '').trim() || null;
+    const endDate = String(req.body.end_date || '').trim() || null;
+    const description = String(req.body.description || '').trim() || null;
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+    if (!/^[A-Z0-9_-]{3,40}$/.test(code)) return actionError(req, res, 400, 'Mã voucher gồm 3–40 ký tự chữ, số, dấu gạch ngang hoặc gạch dưới.');
+    if (!['percent', 'fixed'].includes(discountType)) return actionError(req, res, 400, 'Loại giảm giá không hợp lệ.');
+    if (!Number.isFinite(discountValue) || discountValue <= 0) return actionError(req, res, 400, 'Giá trị giảm phải lớn hơn 0.');
+    if (discountType === 'percent' && discountValue > 100) return actionError(req, res, 400, 'Giảm theo phần trăm không được vượt quá 100%.');
+    if (maxDiscount !== null && (!Number.isFinite(maxDiscount) || maxDiscount <= 0)) return actionError(req, res, 400, 'Mức giảm tối đa phải lớn hơn 0.');
+    if (!Number.isFinite(minOrder) || minOrder < 0) return actionError(req, res, 400, 'Giá trị đơn tối thiểu không hợp lệ.');
+    if (usageLimit !== null && (!Number.isInteger(usageLimit) || usageLimit < 1)) return actionError(req, res, 400, 'Tổng lượt sử dụng phải là số nguyên lớn hơn 0.');
+    if ((startDate && !datePattern.test(startDate)) || (endDate && !datePattern.test(endDate))) return actionError(req, res, 400, 'Ngày hiệu lực không hợp lệ.');
+    if (startDate && endDate && startDate > endDate) return actionError(req, res, 400, 'Ngày kết thúc phải sau hoặc bằng ngày bắt đầu.');
+    if (description && description.length > 255) return actionError(req, res, 400, 'Mô tả không được vượt quá 255 ký tự.');
+
+    try {
+      await pool.query(`
+        INSERT INTO vouchers (code, description, discount_type, discount_value, max_discount, min_order_amount,
+                              usage_limit, start_date, end_date, status, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+      [code, description, discountType, discountValue, discountType === 'percent' ? maxDiscount : null, minOrder,
+        usageLimit, startDate, endDate, req.session.user.id]);
+      return actionSuccess(req, res, `Đã tạo voucher ${code}.`, '/admin/vouchers');
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY') return actionError(req, res, 409, `Mã voucher ${code} đã tồn tại.`);
+      next(error);
+    }
+  });
+
+  router.post('/admin/vouchers/:id/status', async (req, res, next) => {
+    const status = req.body.status;
+    if (!['active', 'inactive'].includes(status)) return actionError(req, res, 400, 'Trạng thái voucher không hợp lệ.');
+    try {
+      const [result] = await pool.query('UPDATE vouchers SET status = ? WHERE id = ?', [status, req.params.id]);
+      if (!result.affectedRows) return actionError(req, res, 404, 'Không tìm thấy voucher.');
+      return actionSuccess(req, res, status === 'active' ? 'Đã bật voucher.' : 'Đã tạm tắt voucher.', '/admin/vouchers', { status });
+    } catch (error) { next(error); }
+  });
+
+  router.post('/admin/vouchers/:id/delete', async (req, res, next) => {
+    try {
+      const [result] = await pool.query(
+        `DELETE FROM vouchers WHERE id = ? AND used_count = 0
+           AND NOT EXISTS (SELECT 1 FROM voucher_usages vu WHERE vu.voucher_id = vouchers.id)`,
+        [req.params.id]);
+      if (!result.affectedRows) return actionError(req, res, 409, 'Voucher đã được sử dụng hoặc không tồn tại. Hãy tạm tắt thay vì xóa.');
+      return actionSuccess(req, res, 'Đã xóa voucher.', '/admin/vouchers');
+    } catch (error) { next(error); }
   });
 
   router.get('/partner/dashboard', requirePartner, async (req, res, next) => {

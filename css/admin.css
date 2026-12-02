@@ -113,6 +113,8 @@ td b { color: var(--text); }
 .filter-bar label, .decision-form label { display: grid; gap: 6px; min-width: 150px; }
 .filter-bar label > span, .decision-form label > span { color: #67738a; font-size: 10px; font-weight: 600; }
 .filter-bar .search-field { flex: 1; max-width: 420px; }
+.filter-bar.wrap { flex-wrap: wrap; }
+.filter-bar label[hidden] { display: none; }
 input, select, textarea { width: 100%; border: 1px solid #dce2eb; border-radius: 9px; outline: none; color: #344056; background: #fff; }
 input, select { height: 38px; padding: 0 11px; }
 textarea { padding: 10px 11px; resize: vertical; }
