@@ -1,4 +1,5 @@
 const express = require('express');
+const { findVoucher, calcDiscount } = require('./voucher_routes');
 
 module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated }) {
   const router = express.Router();
@@ -30,7 +31,7 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     next();
   }
 
-  function buildLines(sessionCart) {
+  function buildLines(sessionCart, voucherCode) {
     const lines = [];
     for (const item of sessionCart || []) {
       const service = SERVICES.find((entry) => Number(entry.id) === Number(item.product_id));
@@ -41,7 +42,14 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     }
     const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
     const fee = Math.round(subtotal * FEE_RATE);
-    return { lines, subtotal, fee, total: subtotal + fee };
+    const voucher = findVoucher(voucherCode);
+    const discount = calcDiscount(voucher, subtotal);
+    return {
+      lines, subtotal, fee, discount,
+      voucher, voucherCode: voucher ? voucher.code : null,
+      voucherLabel: voucher ? voucher.label : '',
+      total: subtotal + fee - discount
+    };
   }
 
   function groupLines(lines) {
@@ -75,8 +83,37 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     });
   }
 
+  // ===== Voucher: áp dụng / gỡ / danh sách mã gợi ý =====
+  const voucherJson = (s) => ({
+    ok: true, subtotal: s.subtotal, fee: s.fee, discount: s.discount,
+    total: s.total, voucherCode: s.voucherCode, label: s.voucherLabel
+  });
+
+  router.post('/api/voucher/apply', requireCustomer, (req, res) => {
+    const code = String(req.body.code || '').trim();
+    if (!code) return res.status(400).json({ ok: false, message: 'Vui lòng nhập mã voucher.' });
+    const voucher = findVoucher(code);
+    if (!voucher) {
+      req.session.voucherCode = null;
+      return req.session.save(() => res.status(404).json({ ok: false, message: 'Mã voucher không hợp lệ.' }));
+    }
+    req.session.voucherCode = voucher.code;
+    const summary = buildLines(req.session.cart, voucher.code);
+    return req.session.save(() => res.json(voucherJson(summary)));
+  });
+
+  router.post('/api/voucher/remove', requireCustomer, (req, res) => {
+    req.session.voucherCode = null;
+    const summary = buildLines(req.session.cart, null);
+    return req.session.save(() => res.json(voucherJson(summary)));
+  });
+
+  router.get('/api/voucher/list', requireCustomer, (req, res) => {
+    res.json(require('./voucher_routes').VOUCHERS.map(({ code, label }) => ({ code, label })));
+  });
+
   router.get('/checkout', requireCustomer, async (req, res, next) => {
-    const summary = buildLines(req.session.cart);
+    const summary = buildLines(req.session.cart, req.session.voucherCode);
     if (!summary.lines.length) return res.redirect('/cart');
     try {
       const user = req.session.user;
@@ -89,7 +126,8 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
   });
 
   router.post('/checkout', requireCustomer, async (req, res) => {
-    const summary = buildLines(req.session.cart);
+    // Luôn tính lại giá + voucher ở server, không tin số tiền từ form
+    const summary = buildLines(req.session.cart, req.session.voucherCode);
     if (!summary.lines.length) return res.redirect('/cart');
 
     const form = req.body;
@@ -120,7 +158,9 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
     try {
       await connection.beginTransaction();
       const orderIds = [];
-      for (const [partnerId, lines] of groups) {
+      let discountLeft = summary.discount;
+      const groupList = [...groups.entries()];
+      for (const [groupIndex, [partnerId, lines]] of groupList.entries()) {
         const scheduleId = Number(form[`schedule_${partnerId}`]);
         const [[schedule]] = await connection.query(
           `SELECT id,work_date,start_time,end_time FROM partner_schedules
@@ -134,7 +174,14 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
         }
         const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
         const fee = Math.round(subtotal * FEE_RATE);
-        const total = subtotal + fee;
+        // Chia giảm giá theo tỷ lệ tiền hàng của từng đối tác; đơn cuối nhận phần dư
+        const isLast = groupIndex === groupList.length - 1;
+        const orderDiscount = isLast
+          ? discountLeft
+          : Math.round(summary.discount * subtotal / summary.subtotal);
+        discountLeft -= orderDiscount;
+        const total = subtotal + fee - orderDiscount; // = final_amount khách trả
+        // Hoa hồng tính trên số tiền khách thực trả (đối tác chịu phần giảm giá)
         const commission = Math.round(total * COMMISSION_RATE / 100);
         const serviceName = lines.map((line) => line.service.title).join(', ').slice(0, 200);
         const [result] = await connection.query(
@@ -143,9 +190,9 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
             event_date, event_time, event_location, note, total_amount, schedule_id,
             discount_amount, final_amount, payment_method, status, source_role,
             commission_rate, commission_amount, partner_payout)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'pending', 'customer', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'customer', ?, ?, ?)`,
           [req.session.user.id, partnerId, name, phone, serviceName, schedule.work_date, schedule.start_time,
-            address, note, subtotal, schedule.id, total, METHODS[form.method], COMMISSION_RATE,
+            address, note, subtotal, schedule.id, orderDiscount, total, METHODS[form.method], COMMISSION_RATE,
             commission, total - commission]
         );
         orderIds.push(result.insertId);
@@ -156,12 +203,16 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
         await connection.query(
           `INSERT INTO order_progress (order_id, status, note, actor_id, actor_role)
            VALUES (?, 'pending', ?, ?, 'user')`,
-          [result.insertId, 'Khách hàng đã đặt dịch vụ và gửi đơn chờ admin duyệt.', req.session.user.id]
+          [result.insertId,
+            'Khách hàng đã đặt dịch vụ và gửi đơn chờ admin duyệt.' +
+            (summary.voucherCode ? ` Áp dụng voucher ${summary.voucherCode} (-${orderDiscount.toLocaleString('vi-VN')} đ).` : ''),
+            req.session.user.id]
         );
         await connection.query("UPDATE partner_schedules SET status='busy' WHERE id=?", [schedule.id]);
       }
       await connection.commit();
       req.session.cart = [];
+      req.session.voucherCode = null;
       return req.session.save(() => res.redirect(`/orders?new=${orderIds.join(',')}`));
     } catch (databaseError) {
       await connection.rollback();
@@ -181,8 +232,8 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
         `SELECT o.*, p.name AS partner_name, r.id AS review_id, r.rating AS review_rating,
                 r.comment AS review_comment, r.status AS review_status
          FROM orders o
-         LEFT JOIN partners p ON p.id = o.partner_id
-         LEFT JOIN reviews r ON r.order_id = o.id
+                LEFT JOIN partners p ON p.id = o.partner_id
+                LEFT JOIN reviews r ON r.order_id = o.id
          WHERE o.user_id = ? ORDER BY o.id DESC`,
         [req.session.user.id]
       );
@@ -194,8 +245,8 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
           `SELECT oi.order_id, oi.service_id, oi.quantity, oi.price,
                   s.title, s.image, p.name AS partner
            FROM order_items oi
-           LEFT JOIN services s ON s.id = oi.service_id
-           LEFT JOIN partners p ON p.id = s.partner_id
+                  LEFT JOIN services s ON s.id = oi.service_id
+                  LEFT JOIN partners p ON p.id = s.partner_id
            WHERE oi.order_id IN (?)`, [ids]
         );
         [progressRows] = await pool.query(
@@ -287,8 +338,8 @@ module.exports = function createCheckoutRoutes({ pool, SERVICES, isAuthenticated
       );
       await connection.query(
         `UPDATE services s SET
-           s.rating = (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.service_id = s.id AND r.status = 'published'),
-           s.reviews = (SELECT COUNT(*) FROM reviews r WHERE r.service_id = s.id AND r.status = 'published')
+                             s.rating = (SELECT COALESCE(AVG(r.rating), 0) FROM reviews r WHERE r.service_id = s.id AND r.status = 'published'),
+                             s.reviews = (SELECT COUNT(*) FROM reviews r WHERE r.service_id = s.id AND r.status = 'published')
          WHERE s.id = ?`, [order.service_id]
       );
       await connection.commit();
