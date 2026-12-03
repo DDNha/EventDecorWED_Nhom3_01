@@ -37,7 +37,7 @@
                   <option value="">Chọn ngày và khung giờ</option>
                   {% for slot in group.slots %}
                   <option value="{{ slot.id }}" {% if form['schedule_' + group.partnerId] == slot.id %}selected{% endif %}>
-                    {{ slot.work_date.toLocaleDateString('vi-VN') }} · {{ slot.start_time.slice(0,5) }}–{{ slot.end_time.slice(0,5) }}{% if slot.note %} · {{ slot.note }}{% endif %}
+                  {{ slot.work_date.toLocaleDateString('vi-VN') }} · {{ slot.start_time.slice(0,5) }}–{{ slot.end_time.slice(0,5) }}{% if slot.note %} · {{ slot.note }}{% endif %}
                   </option>
                   {% endfor %}
                 </select>
@@ -80,15 +80,32 @@
           </div>
           {% endfor %}
           <hr>
+          <!-- Voucher -->
+          <div class="pb-3 mb-3 border-bottom">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="small fw-semibold">Add voucher</span>
+              <span id="voucherChips" class="d-flex gap-1" {% if voucherCode %}style="display:none!important"{% endif %}></span>
+            </div>
+            <div class="input-group">
+              <input id="voucherInput" type="text" class="form-control text-uppercase" placeholder="Nhập mã giảm giá"
+                     value="{{ voucherCode or '' }}" autocomplete="off" {% if voucherCode %}disabled{% endif %}>
+              <button id="voucherBtn" type="button" class="btn {% if voucherCode %}btn-outline-secondary{% else %}btn-danger{% endif %}">{% if voucherCode %}Gỡ{% else %}Áp dụng{% endif %}</button>
+            </div>
+            <div id="voucherMsg" class="small mt-1 {% if voucherCode %}text-success{% endif %}">{% if voucherCode %}Đã áp dụng {{ voucherCode }}: {{ voucherLabel }}{% endif %}</div>
+          </div>
+
           <div class="d-flex justify-content-between mb-2">
             <span class="text-muted">Tạm tính</span><span>{{ subtotal | vnd }} ₫</span>
           </div>
-          <div class="d-flex justify-content-between mb-3">
-            <span class="text-muted">Phí dịch vụ (5%)</span><span>{{ fee | vnd }} ₫</span>
+          <div class="d-flex justify-content-between mb-2">
+            <span class="text-muted">Phí dịch vụ (5%)</span><span id="ckFee">{{ fee | vnd }} ₫</span>
+          </div>
+          <div class="d-flex justify-content-between mb-3 text-success fw-semibold" id="ckDiscountRow" {% if not discount %}style="display:none!important"{% endif %}>
+            <span id="ckDiscountLabel">Voucher ({{ voucherCode }})</span><span id="ckDiscount">-{{ discount | vnd }} ₫</span>
           </div>
           <div class="d-flex justify-content-between mb-4">
             <span class="fw-bold fs-5">Tổng cộng</span>
-            <span class="fw-bold fs-5" style="color:#ed4690;">{{ total | vnd }} ₫</span>
+            <span class="fw-bold fs-5" id="ckTotal" style="color:#ed4690;">{{ total | vnd }} ₫</span>
           </div>
           <button type="submit" class="btn w-100 text-white fw-bold rounded-pill py-2"
                   style="background: linear-gradient(to right,#ed4690,#5522cc);">
@@ -100,4 +117,80 @@
     </div>
   </form>
 </div>
+
+<script>
+  (function () {
+    var $ = function (id) { return document.getElementById(id); };
+    var vnd = function (n) { return Number(n).toLocaleString('vi-VN') + ' ₫'; };
+    var applied = {{ 'true' if voucherCode else 'false' }};
+
+    function post(url, body) {
+      return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify(body || {})
+      }).then(function (r) { return r.json(); });
+    }
+
+    function render(d) {
+      $('ckFee').textContent = vnd(d.fee);
+      $('ckTotal').textContent = vnd(d.total);
+      $('ckDiscountRow').style.setProperty('display', d.discount > 0 ? 'flex' : 'none', 'important');
+      $('ckDiscountLabel').textContent = 'Voucher (' + (d.voucherCode || '') + ')';
+      $('ckDiscount').textContent = '-' + vnd(d.discount);
+    }
+
+    function setApplied(on, d) {
+      applied = on;
+      $('voucherInput').disabled = on;
+      if (!on) $('voucherInput').value = '';
+      $('voucherBtn').textContent = on ? 'Gỡ' : 'Áp dụng';
+      $('voucherBtn').className = 'btn ' + (on ? 'btn-outline-secondary' : 'btn-danger');
+      $('voucherChips').style.setProperty('display', on ? 'none' : 'flex', 'important');
+      $('voucherMsg').className = 'small mt-1' + (on ? ' text-success' : '');
+      $('voucherMsg').textContent = on ? 'Đã áp dụng ' + d.voucherCode + ': ' + d.label : '';
+    }
+
+    function apply(code) {
+      post('/api/voucher/apply', { code: code }).then(function (d) {
+        if (!d.ok) {
+          $('voucherMsg').className = 'small mt-1 text-danger';
+          $('voucherMsg').textContent = d.message;
+          return;
+        }
+        $('voucherInput').value = d.voucherCode;
+        setApplied(true, d);
+        render(d);
+      });
+    }
+
+    $('voucherBtn').addEventListener('click', function () {
+      if (applied) {
+        post('/api/voucher/remove').then(function (d) { setApplied(false); render(d); });
+      } else {
+        apply($('voucherInput').value);
+      }
+    });
+
+    // Enter trong ô voucher chỉ áp dụng mã, không submit form đặt hàng
+    $('voucherInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); $('voucherBtn').click(); }
+    });
+
+    fetch('/api/voucher/list', { headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(function (list) {
+        list.forEach(function (v) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = v.code;
+          b.title = v.label;
+          b.className = 'btn btn-sm btn-outline-danger py-0';
+          b.style.borderStyle = 'dashed';
+          b.onclick = function () { apply(v.code); };
+          $('voucherChips').appendChild(b);
+        });
+      });
+  })();
+</script>
 {% endblock %}
